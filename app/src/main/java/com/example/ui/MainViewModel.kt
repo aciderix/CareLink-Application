@@ -15,6 +15,7 @@ import com.example.security.*
 import com.example.service.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import java.io.File
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val context = application
@@ -31,6 +32,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val pairingSeconds = MutableStateFlow(0)
     private val _themeMode = MutableStateFlow(prefs.themeMode)
     val themeMode = _themeMode.asStateFlow()
+    private val _updateState = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
+    val updateState = _updateState.asStateFlow()
+    private val _dismissedUpdateVersion = MutableStateFlow(prefs.dismissedUpdateVersion)
+    val dismissedUpdateVersion = _dismissedUpdateVersion.asStateFlow()
+    private var updateJob: Job? = null
     /** Room to open, requested by a notification tap; consumed by the UI. */
     val openRoomRequest = MutableStateFlow<String?>(null)
     fun setThemeMode(mode: ThemeMode) { prefs.themeMode = mode; _themeMode.value = mode }
@@ -46,6 +52,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (role.value == DeviceRole.ROOM_UNIT && ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             message.value = "Microphone non autorisé : la surveillance n’a pas repris. Autorisez-le puis touchez Reprendre."
         } else if (role.value != DeviceRole.NONE) start(role.value)
+        checkForUpdates(manual = false)
+    }
+    fun checkForUpdates(manual: Boolean = true) {
+        val current = _updateState.value
+        if (current is AppUpdateUiState.Downloading || current is AppUpdateUiState.Checking) return
+        val now = System.currentTimeMillis()
+        if (!manual && now - prefs.lastUpdateCheckMs < 30 * 60 * 1000L) return
+        updateJob?.cancel()
+        if (manual) _updateState.value = AppUpdateUiState.Checking
+        updateJob = viewModelScope.launch(Dispatchers.IO) {
+            val outcome = AppUpdater.checkLatestRelease()
+            prefs.lastUpdateCheckMs = System.currentTimeMillis()
+            when (outcome) {
+                is AppUpdater.CheckOutcome.UpdateFound -> {
+                    val existing = _updateState.value
+                    if (existing is AppUpdateUiState.ReadyToInstall &&
+                        existing.release.version == outcome.release.version &&
+                        existing.apkFile.exists()) {
+                        return@launch
+                    }
+                    _updateState.value = AppUpdateUiState.Available(outcome.release)
+                }
+                AppUpdater.CheckOutcome.UpToDate -> {
+                    _updateState.value = if (manual) AppUpdateUiState.UpToDate(System.currentTimeMillis()) else AppUpdateUiState.Idle
+                }
+                is AppUpdater.CheckOutcome.Failed -> {
+                    if (manual) _updateState.value = AppUpdateUiState.Error(outcome.message)
+                }
+            }
+        }
+    }
+    fun downloadAndInstallUpdate(launchInstaller: (File) -> Unit) {
+        val state = _updateState.value
+        if (state is AppUpdateUiState.ReadyToInstall && state.apkFile.exists()) {
+            launchInstaller(state.apkFile)
+            return
+        }
+        val release = when (state) {
+            is AppUpdateUiState.Available -> state.release
+            is AppUpdateUiState.Error -> state.release
+            is AppUpdateUiState.ReadyToInstall -> state.release
+            else -> null
+        } ?: return
+        updateJob?.cancel()
+        _updateState.value = AppUpdateUiState.Downloading(release, 0f, 0L, release.sizeBytes)
+        updateJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val apkFile = AppUpdater.downloadAndVerifyApk(context, release) { progress, downloaded, total ->
+                    _updateState.value = AppUpdateUiState.Downloading(release, progress, downloaded, total)
+                }
+                _updateState.value = AppUpdateUiState.ReadyToInstall(release, apkFile)
+                withContext(Dispatchers.Main) { launchInstaller(apkFile) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _updateState.value = AppUpdateUiState.Error(e.message ?: "Téléchargement impossible.", release)
+            }
+        }
+    }
+    fun dismissUpdateAlert(version: String) {
+        prefs.dismissedUpdateVersion = version
+        _dismissedUpdateVersion.value = version
     }
     fun start(next: DeviceRole) {
         try {

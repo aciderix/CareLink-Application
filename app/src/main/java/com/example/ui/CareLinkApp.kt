@@ -59,11 +59,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
+import com.example.data.AppUpdateUiState
+import com.example.data.AppUpdater
+import com.example.data.ReleaseUpdate
 import com.example.model.*
 import com.example.security.AdminPin
 import com.example.security.PinThrottle
 import com.example.service.*
 import com.example.ui.theme.Care
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -136,7 +140,8 @@ private val naturalOrder = Comparator<String> { a, b ->
 
 @Composable
 fun CareLinkApp(vm: MainViewModel, startRole: (DeviceRole) -> Unit,
-    requestMicrophone: (() -> Unit) -> Unit, requestCamera: (() -> Unit) -> Unit) {
+    requestMicrophone: (() -> Unit) -> Unit, requestCamera: (() -> Unit) -> Unit,
+    installApk: (File) -> Unit = {}) {
     val role by vm.role.collectAsStateWithLifecycle()
     val codeProtectionEnabled by vm.codeProtectionEnabled.collectAsStateWithLifecycle()
     val themeMode by vm.themeMode.collectAsStateWithLifecycle()
@@ -147,6 +152,8 @@ fun CareLinkApp(vm: MainViewModel, startRole: (DeviceRole) -> Unit,
     val seconds by vm.pairingSeconds.collectAsStateWithLifecycle()
     val peers by vm.peers.collectAsStateWithLifecycle()
     val openRequest by vm.openRoomRequest.collectAsStateWithLifecycle()
+    val updateState by vm.updateState.collectAsStateWithLifecycle()
+    val dismissedUpdateVersion by vm.dismissedUpdateVersion.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     val snackbar = remember { SnackbarHostState() }
@@ -219,8 +226,21 @@ fun CareLinkApp(vm: MainViewModel, startRole: (DeviceRole) -> Unit,
     BackHandler(tab != 0 && detailId == null && !addRoom) { tab = 0 }
     LaunchedEffect(tab) { if (tab == 2) vm.reloadPeers() }
     val openSettings = { protect("Ouvrir les réglages professionnels ?", confirm = false) { tab = 2; detailId = null } }
+    val availableRelease = when (val u = updateState) {
+        is AppUpdateUiState.Available -> u.release
+        is AppUpdateUiState.Downloading -> u.release
+        is AppUpdateUiState.ReadyToInstall -> u.release
+        is AppUpdateUiState.Error -> u.release
+        else -> null
+    }
+    val hasUpdateBadge = availableRelease != null
+    val showUpdateBanner = availableRelease != null &&
+        availableRelease.version != dismissedUpdateVersion &&
+        tab != 2 && !addRoom && role != DeviceRole.NONE
+
     CareLinkScaffold(role, monitor, tab, role != DeviceRole.NONE && !addRoom,
         back = if (addRoom || detailId != null) ({ if (addRoom) { addRoom = false; scan = false } else detailId = null }) else null,
+        hasUpdate = hasUpdateBadge,
         pause = { paused ->
             if (paused && vm.prefs.isRoleLocked) protect("Mettre les alertes et rappels de ce veilleur en pause ?") { vm.setMonitoringPaused(true) }
             else vm.setMonitoringPaused(paused)
@@ -229,39 +249,57 @@ fun CareLinkApp(vm: MainViewModel, startRole: (DeviceRole) -> Unit,
         snackbar = snackbar) { body ->
             val wide = body.widthIn(max = 1280.dp).fillMaxSize()
             val form = body.widthIn(max = 720.dp).fillMaxSize()
-            when {
-                role == DeviceRole.NONE -> Welcome(body.widthIn(max = 960.dp).fillMaxSize(), startRole)
-                addRoom -> AddRoomScreen(form, monitor, scan,
-                    startScan = { requestCamera { if (addRoom) scan = true } },
-                    submit = { vm.importPairing(it); scan = false; addRoom = false },
-                    error = { vm.message.value = it; scan = false },
-                    cancel = { addRoom = false; scan = false })
-                tab == 2 -> SettingsPanel(form, vm, role, codeProtectionEnabled, themeMode, monitor.notificationWarnings, peers,
-                    stop = { protect("Arrêter la surveillance sur ce téléphone ?") { vm.stop(); tab = 0 } },
-                    enableLock = {
-                        protectedAction = { vm.setCodeProtection(true); vm.message.value = "Protection par code activée" }
-                        confirmLabel = "Activer la protection des réglages ?"
-                        setupPin = vm.prefs.pinHash.isBlank(); pinDialog = true
-                    },
-                    disableLock = { protect("Désactiver la protection des réglages ?") { vm.setCodeProtection(false); vm.message.value = "Protection désactivée" } },
-                    test = { protect("Envoyer un événement de test ?") { vm.test() } },
-                    pair = { protect("Ouvrir un appairage à usage unique pendant deux minutes ?", confirm = false) { vm.newPairing() } },
-                    revoke = { id -> protect("Révoquer l’accès de ce veilleur ?") { vm.revoke(id) } })
-                role == DeviceRole.ROOM_UNIT -> RoomHomePanel(wide, room, vm.prefs.roomName,
-                    resume = { startRole(DeviceRole.ROOM_UNIT) },
-                    settings = openSettings,
-                    pair = { protect("Appairer un poste veilleur ?", confirm = false) { vm.newPairing() } })
-                tab == 1 -> EventList(wide, monitor.history, monitor.pendingActions, vm::eventActions)
-                selected != null -> RoomDetailPanel(wide, selected, monitor,
-                    listen = { vm.toggleMute(selected.id) }, talk = { talkId = selected.id },
-                    reconnect = { vm.reconnect(selected.id) }, eventAction = vm::eventActions,
-                    threshold = { value -> protect("Appliquer un seuil relatif de $value ?") { vm.remoteThreshold(selected.id, value) } },
-                    updateAddress = { address -> protect("Utiliser cette adresse réseau pour la chambre ?") { vm.updateAddress(selected.id, address) } },
-                    pair = { protect("Reprendre l’appairage avec un nouveau QR ?", confirm = false) { addRoom = true } },
-                    forget = { protect("Retirer cette chambre des appareils attendus ? Ses événements seront conservés.") { vm.forget(selected.id); detailId = null } })
-                else -> MonitorDashboard(wide, monitor, add = { protect("Appairer une nouvelle chambre ?", confirm = false) { addRoom = true } },
-                    select = { detailId = it }, eventAction = vm::eventActions, resume = { startRole(DeviceRole.MONITOR_UNIT) },
-                    toggleMute = vm::toggleMute)
+            Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                if (showUpdateBanner) {
+                    UpdateAlertBanner(
+                        version = availableRelease!!.version,
+                        openSettings = openSettings,
+                        dismiss = { vm.dismissUpdateAlert(availableRelease.version) }
+                    )
+                }
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                    when {
+                        role == DeviceRole.NONE -> Welcome(body.widthIn(max = 960.dp).fillMaxSize(), startRole)
+                        addRoom -> AddRoomScreen(form, monitor, scan,
+                            startScan = { requestCamera { if (addRoom) scan = true } },
+                            submit = { vm.importPairing(it); scan = false; addRoom = false },
+                            error = { vm.message.value = it; scan = false },
+                            cancel = { addRoom = false; scan = false })
+                        tab == 2 -> SettingsPanel(form, vm, role, codeProtectionEnabled, themeMode, monitor.notificationWarnings, peers,
+                            updateState = updateState,
+                            onCheckUpdate = { vm.checkForUpdates(manual = true) },
+                            onDownloadInstall = {
+                                protect("Télécharger et installer la mise à jour CareLink ?") {
+                                    vm.downloadAndInstallUpdate(installApk)
+                                }
+                            },
+                            stop = { protect("Arrêter la surveillance sur ce téléphone ?") { vm.stop(); tab = 0 } },
+                            enableLock = {
+                                protectedAction = { vm.setCodeProtection(true); vm.message.value = "Protection par code activée" }
+                                confirmLabel = "Activer la protection des réglages ?"
+                                setupPin = vm.prefs.pinHash.isBlank(); pinDialog = true
+                            },
+                            disableLock = { protect("Désactiver la protection des réglages ?") { vm.setCodeProtection(false); vm.message.value = "Protection désactivée" } },
+                            test = { protect("Envoyer un événement de test ?") { vm.test() } },
+                            pair = { protect("Ouvrir un appairage à usage unique pendant deux minutes ?", confirm = false) { vm.newPairing() } },
+                            revoke = { id -> protect("Révoquer l’accès de ce veilleur ?") { vm.revoke(id) } })
+                        role == DeviceRole.ROOM_UNIT -> RoomHomePanel(wide, room, vm.prefs.roomName,
+                            resume = { startRole(DeviceRole.ROOM_UNIT) },
+                            settings = openSettings,
+                            pair = { protect("Appairer un poste veilleur ?", confirm = false) { vm.newPairing() } })
+                        tab == 1 -> EventList(wide, monitor.history, monitor.pendingActions, vm::eventActions)
+                        selected != null -> RoomDetailPanel(wide, selected, monitor,
+                            listen = { vm.toggleMute(selected.id) }, talk = { talkId = selected.id },
+                            reconnect = { vm.reconnect(selected.id) }, eventAction = vm::eventActions,
+                            threshold = { value -> protect("Appliquer un seuil relatif de $value ?") { vm.remoteThreshold(selected.id, value) } },
+                            updateAddress = { address -> protect("Utiliser cette adresse réseau pour la chambre ?") { vm.updateAddress(selected.id, address) } },
+                            pair = { protect("Reprendre l’appairage avec un nouveau QR ?", confirm = false) { addRoom = true } },
+                            forget = { protect("Retirer cette chambre des appareils attendus ? Ses événements seront conservés.") { vm.forget(selected.id); detailId = null } })
+                        else -> MonitorDashboard(wide, monitor, add = { protect("Appairer une nouvelle chambre ?", confirm = false) { addRoom = true } },
+                            select = { detailId = it }, eventAction = vm::eventActions, resume = { startRole(DeviceRole.MONITOR_UNIT) },
+                            toggleMute = vm::toggleMute)
+                    }
+                }
             }
     }
     if (confirmLabel != null && !pinDialog) AlertDialog(onDismissRequest = { confirmLabel = null; protectedAction = null },
@@ -292,6 +330,7 @@ private val destinationIcons = listOf(Icons.Outlined.GridView to Icons.Filled.Gr
 
 @Composable internal fun CareLinkScaffold(role: DeviceRole, monitor: MonitorMonitoringService.MonitorServiceState,
     tab: Int, showNavigation: Boolean, back: (() -> Unit)? = null,
+    hasUpdate: Boolean = false,
     pause: (Boolean) -> Unit = {},
     navigate: (Int) -> Unit, snackbar: SnackbarHostState = remember { SnackbarHostState() },
     content: @Composable (Modifier) -> Unit) {
@@ -345,7 +384,7 @@ private val destinationIcons = listOf(Icons.Outlined.GridView to Icons.Filled.Gr
                         HorizontalDivider(color = care.border)
                         NavigationBar(Modifier.testTag("navigation_bar"), containerColor = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 0.dp) {
                             destinations.forEach { index -> NavigationBarItem(selected = tab == index, onClick = { navigate(index) }, colors = navColors,
-                                icon = { DestinationIcon(index, tab == index, count) }, label = { Text(destinationLabels[index]) }) }
+                                icon = { DestinationIcon(index, tab == index, count, hasUpdate) }, label = { Text(destinationLabels[index]) }) }
                         }
                     }
                 }) { padding ->
@@ -355,7 +394,7 @@ private val destinationIcons = listOf(Icons.Outlined.GridView to Icons.Filled.Gr
                             windowInsets = WindowInsets(0, 0, 0, 0)) {
                             Spacer(Modifier.height(8.dp))
                             destinations.forEach { index -> NavigationRailItem(selected = tab == index, onClick = { navigate(index) }, colors = railColors,
-                                icon = { DestinationIcon(index, tab == index, count) }, label = { Text(destinationLabels[index]) }) }
+                                icon = { DestinationIcon(index, tab == index, count, hasUpdate) }, label = { Text(destinationLabels[index]) }) }
                         }
                         VerticalDivider(color = care.border)
                     }
@@ -366,9 +405,14 @@ private val destinationIcons = listOf(Icons.Outlined.GridView to Icons.Filled.Gr
     }
 }
 
-@Composable private fun DestinationIcon(index: Int, selected: Boolean, count: Int) {
-    if (index == 1) EventNavigationIcon(count, selected)
-    else Icon(if (selected) destinationIcons[index].second else destinationIcons[index].first, null)
+@Composable private fun DestinationIcon(index: Int, selected: Boolean, count: Int, hasUpdate: Boolean = false) {
+    when {
+        index == 1 -> EventNavigationIcon(count, selected)
+        index == 2 && hasUpdate -> BadgedBox(badge = { Badge(containerColor = MaterialTheme.colorScheme.primary) }) {
+            Icon(if (selected) destinationIcons[index].second else destinationIcons[index].first, "Mise à jour disponible dans les réglages")
+        }
+        else -> Icon(if (selected) destinationIcons[index].second else destinationIcons[index].first, null)
+    }
 }
 
 @Composable internal fun EventNavigationIcon(count: Int, selected: Boolean = false) {
@@ -1187,9 +1231,146 @@ private fun roomInformation(room: RoomUnitState, events: List<RoomAlertEvent>): 
     }
 }
 
+@Composable internal fun UpdateAlertBanner(version: String, openSettings: () -> Unit, dismiss: () -> Unit) {
+    Surface(
+        Modifier.fillMaxWidth().testTag("update_alert_banner"),
+        color = MaterialTheme.colorScheme.primaryContainer
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(Icons.Outlined.SystemUpdate, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+            Text(
+                "Mise à jour v$version disponible",
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            TextButton(onClick = openSettings) { Text("Voir") }
+            IconButton(onClick = dismiss, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
+                Icon(Icons.Outlined.Close, "Ignorer l’alerte de mise à jour", tint = MaterialTheme.colorScheme.onPrimaryContainer)
+            }
+        }
+    }
+}
+
+@Composable internal fun UpdateCard(
+    updateState: AppUpdateUiState,
+    onCheck: () -> Unit,
+    onDownloadInstall: () -> Unit,
+    onOpenGitHub: (String) -> Unit
+) {
+    Panel(Modifier.testTag("update_panel")) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Icon(Icons.Outlined.SystemUpdate, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+            Column(Modifier.weight(1f)) {
+                Text("Mise à jour de l’application", style = MaterialTheme.typography.titleSmall)
+                Text("Version installée : ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall, color = Care.colors.textSecondary)
+            }
+            if (updateState is AppUpdateUiState.Available || updateState is AppUpdateUiState.ReadyToInstall) {
+                StatusPill("Disponible", Tone.ACCENT)
+            }
+        }
+        when (updateState) {
+            AppUpdateUiState.Idle, is AppUpdateUiState.UpToDate -> {
+                if (updateState is AppUpdateUiState.UpToDate) {
+                    Notice("CareLink est à jour (dépôt ${AppUpdater.REPO_OWNER}/${AppUpdater.REPO_NAME}).", Tone.OK)
+                }
+                OutlinedButton(
+                    onClick = onCheck,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("check_update_button"),
+                    shape = MaterialTheme.shapes.medium
+                ) {
+                    Icon(Icons.Outlined.Refresh, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
+                    Text("Vérifier les mises à jour")
+                }
+            }
+            AppUpdateUiState.Checking -> {
+                LinearProgressIndicator(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape))
+                Text("Vérification sur GitHub en cours…", style = MaterialTheme.typography.bodySmall, color = Care.colors.textSecondary)
+            }
+            is AppUpdateUiState.Available -> {
+                val r = updateState.release
+                Text("Nouvelle version v${r.version} disponible sur GitHub.", style = MaterialTheme.typography.bodyMedium)
+                if (r.releaseNotes.isNotBlank()) {
+                    Text(r.releaseNotes, style = MaterialTheme.typography.bodySmall, color = Care.colors.textSecondary, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                }
+                Text("Pensez à installer cette même version sur les téléphones chambres et veilleurs.",
+                    style = MaterialTheme.typography.bodySmall, color = Care.colors.textSecondary)
+                if (r.apkUrl != null) {
+                    Button(
+                        onClick = onDownloadInstall,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("download_install_button"),
+                        shape = MaterialTheme.shapes.medium
+                    ) {
+                        Icon(Icons.Outlined.Download, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
+                        Text("Télécharger et installer")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = { onOpenGitHub(r.releaseUrl) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        shape = MaterialTheme.shapes.medium
+                    ) {
+                        Icon(Icons.AutoMirrored.Outlined.OpenInNew, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
+                        Text("Ouvrir la release sur GitHub")
+                    }
+                }
+            }
+            is AppUpdateUiState.Downloading -> {
+                val r = updateState.release
+                val mbDown = updateState.downloadedBytes / (1024f * 1024f)
+                val mbTotal = updateState.totalBytes / (1024f * 1024f)
+                Text(
+                    if (updateState.totalBytes > 0) "Téléchargement v${r.version} · ${"%.1f".format(Locale.FRANCE, mbDown)} / ${"%.1f".format(Locale.FRANCE, mbTotal)} Mo"
+                    else "Téléchargement v${r.version}…",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                if (updateState.totalBytes > 0) {
+                    LinearProgressIndicator(
+                        progress = { updateState.progress },
+                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                        drawStopIndicator = {}
+                    )
+                } else {
+                    LinearProgressIndicator(Modifier.fillMaxWidth().height(6.dp).clip(CircleShape))
+                }
+            }
+            is AppUpdateUiState.ReadyToInstall -> {
+                Notice("Version v${updateState.release.version} téléchargée et vérifiée (signature conforme).", Tone.OK)
+                Button(
+                    onClick = onDownloadInstall,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("install_ready_button"),
+                    shape = MaterialTheme.shapes.medium
+                ) {
+                    Icon(Icons.Outlined.InstallMobile, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
+                    Text("Installer maintenant")
+                }
+            }
+            is AppUpdateUiState.Error -> {
+                Notice(updateState.message, Tone.CRITICAL)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = if (updateState.release != null) onDownloadInstall else onCheck,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        shape = MaterialTheme.shapes.medium
+                    ) { Text("Réessayer") }
+                    updateState.release?.let { r ->
+                        TextButton(onClick = { onOpenGitHub(r.releaseUrl) }) { Text("GitHub") }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable private fun SettingsPanel(modifier: Modifier, vm: MainViewModel, role: DeviceRole, codeProtectionEnabled: Boolean, themeMode: ThemeMode,
-    warnings: List<String>, peers: List<String>, stop: () -> Unit,
-    enableLock: () -> Unit, disableLock: () -> Unit, test: () -> Unit, pair: () -> Unit, revoke: (String) -> Unit) {
+    warnings: List<String>, peers: List<String>, updateState: AppUpdateUiState, onCheckUpdate: () -> Unit, onDownloadInstall: () -> Unit,
+    stop: () -> Unit, enableLock: () -> Unit, disableLock: () -> Unit, test: () -> Unit, pair: () -> Unit, revoke: (String) -> Unit) {
     val context = LocalContext.current
     val room by vm.room.collectAsStateWithLifecycle()
     // Value in service: follows remote changes made by a monitor while this screen is open.
@@ -1205,6 +1386,17 @@ private fun roomInformation(room: RoomUnitState, events: List<RoomAlertEvent>): 
                 Text("Version ${BuildConfig.VERSION_NAME} · utilisez la même version sur les chambres et les veilleurs.",
                     style = MaterialTheme.typography.bodySmall, color = Care.colors.textSecondary)
             }
+        }
+        item { SectionLabel("Mise à jour") }
+        item {
+            UpdateCard(
+                updateState = updateState,
+                onCheck = onCheckUpdate,
+                onDownloadInstall = onDownloadInstall,
+                onOpenGitHub = { url ->
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
+                }
+            )
         }
         if (role == DeviceRole.ROOM_UNIT) {
             item { SectionLabel("Chambre") }

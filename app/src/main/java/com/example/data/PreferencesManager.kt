@@ -98,6 +98,12 @@ class PreferencesManager(context: Context) {
     var pinLockedUntil: Long
         get() = prefs.getLong("pin_locked_until", 0L)
         set(value) = prefs.edit().putLong("pin_locked_until", value).apply()
+    var lastUpdateCheckMs: Long
+        get() = prefs.getLong("last_update_check_ms", 0L)
+        set(value) = prefs.edit().putLong("last_update_check_ms", value).apply()
+    var dismissedUpdateVersion: String
+        get() = prefs.getString("dismissed_update_version", "") ?: ""
+        set(value) = prefs.edit().putString("dismissed_update_version", value).apply()
     companion object { private val identityLock = Any() }
 
     fun getThresholdForRoom(roomId: String): Int {
